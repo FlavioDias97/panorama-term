@@ -149,11 +149,15 @@
   }
 }
 
+.actions {
+  display: flex;
+  gap: 6px;
+}
+
 .action {
   display: flex;
   gap: 6px;
   align-items: center;
-  align-self: flex-start;
   padding: 2px 6px;
   font: inherit;
   font-size: 11px;
@@ -166,6 +170,10 @@
   &:hover {
     color: var(--text-1);
     background: var(--hover-1);
+  }
+
+  &[data-tone='stop']:hover {
+    color: var(--danger, #e5484d);
   }
 }
 

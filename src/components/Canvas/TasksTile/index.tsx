@@ -3,12 +3,13 @@ import type { WorkerRow } from '~/usecase/util/orchWorkers';
 import type { BgTask, TasksDetail } from '~/usecase/util/bgTasks';
 
 import React from 'react';
-import { Bot, Radio, Trash2, ChevronDown, ChevronRight, SquareTerminal, ExternalLink } from 'lucide-react';
+import { Bot, Radio, Square, Trash2, ChevronDown, ChevronRight, SquareTerminal, ExternalLink } from 'lucide-react';
 
 import { formatElapsed } from '~/usecase/util/elapsed';
 import { useFileTail } from '~/usecase/hooks/useFileTail';
 import { useCodexFeed } from '~/usecase/hooks/useCodexFeed';
 import ClaudeLogo from '~/components/commons/ClaudeLogo';
+import { cancelTask } from '~/adapter/orch/orch.client';
 import { requestShowWorker } from '~/usecase/util/orchBoardRequest';
 import { WORKER_STATUS_LABEL } from '~/usecase/util/orchWorkers';
 import { useOrchWorkers, useWorkerScreen } from '~/usecase/hooks/useOrchWorkers';
@@ -193,9 +194,16 @@ const WorkerItem = ({ row, now, open, visible, detail, onToggle }: WorkerItemPro
   const summarize = detail !== 'compact' && running && !row.note;
   const screen = useWorkerScreen(row.runId, visible && row.live && (open || summarize) ? row.dispatchId : undefined);
   const summary = row.note ?? (summarize ? lastLine(screen) : undefined);
+  const [stopError, setStopError] = React.useState<string | null>(null);
   const showTerminal = () =>
     row.tileId &&
     requestShowWorker({ tileId: row.tileId, cwd: row.worktree ?? '', group: { id: row.runId, title: row.runTitle } });
+  // Cancels the task: its worker stops and nothing retries it.
+  const stop = () => {
+    setStopError(null);
+    cancelTask({ runId: row.runId, taskId: row.taskId }).catch((e) => setStopError(e instanceof Error ? e.message : String(e)));
+  };
+  const stoppable = !row.ended && row.status !== 'review';
 
   return (
     <div className={styles.task} data-ended={row.ended}>
@@ -225,15 +233,26 @@ const WorkerItem = ({ row, now, open, visible, detail, onToggle }: WorkerItemPro
           </div>
           {row.note && <p className={styles.label}>{row.note}</p>}
           {row.live ? (
-            <>
-              <Output text={screen} error={null} />
-              <button type="button" className={styles.action} onClick={showTerminal}>
-                <ExternalLink size={12} />
-                Show terminal
-              </button>
-            </>
+            <Output text={screen} error={null} />
           ) : (
             <p className={styles.note}>{row.dispatchId ? 'Its terminal is closed.' : 'Not started yet.'}</p>
+          )}
+          {stopError && <p className={styles.note}>{stopError}</p>}
+          {(row.live || stoppable) && (
+            <div className={styles.actions}>
+              {row.live && (
+                <button type="button" className={styles.action} onClick={showTerminal}>
+                  <ExternalLink size={12} />
+                  Show terminal
+                </button>
+              )}
+              {stoppable && (
+                <button type="button" className={styles.action} data-tone="stop" onClick={stop}>
+                  <Square size={12} />
+                  Stop
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
