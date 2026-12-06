@@ -499,6 +499,12 @@ pub fn host_main() {
     host::run_host_server(host_port());
 }
 
+fn bind_brain_port() -> std::io::Result<TcpListener> {
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", port()))?;
+    std_listener.set_nonblocking(true)?;
+    TcpListener::from_std(std_listener)
+}
+
 pub async fn brain_main() {
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() != Some(DAEMON_ARG) {
@@ -507,6 +513,14 @@ pub async fn brain_main() {
     if let Some(path) = fresh_path() {
         std::env::set_var("PATH", path);
     }
+    // a second brain must exit before it connects to the host: the host routes exit events to its newest client
+    let listener = match bind_brain_port() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[brain] port {} unavailable, another brain is running: {e}", port());
+            return;
+        }
+    };
     orch::cli_env::prewarm();
     tokio::task::block_in_place(|| reconnect_sessions());
     uninstall_claude_hook();
@@ -515,9 +529,6 @@ pub async fn brain_main() {
     install_kimi_statusline();
     install_agy_hooks();
     install_codex_shims();
-    let listener = TcpListener::bind(("127.0.0.1", port()))
-        .await
-        .expect("bind sidecar port");
     if let Err(e) = service_bridge::init() { eprintln!("[host service] {e}"); }
     mobile::boot();
     tokio::task::block_in_place(|| orch::init());
@@ -2045,6 +2056,8 @@ const AGENT_STATE_KEYS: &[&str] = &[
     "contextTokens",
     "contextPercent",
     "contextWindow",
+    "compactWindow",
+    "compactAt",
     "permissionMode",
     "thinking",
     "outputStyle",
@@ -2241,6 +2254,11 @@ fn handle_agent_status(body: &[u8]) {
     }
     if from_mod || from_codex || from_agy {
         mobile::record_status(&tile_id, &v["status"]);
+        if from_mod {
+            if let Some(c) = v["compacting"].as_bool() {
+                mobile::record_compacting(&tile_id, c);
+            }
+        }
     }
     let msg = if from_mod || from_codex || from_agy {
         agent_state_ws_msg(&v.to_string())
@@ -3819,7 +3837,7 @@ fn default_shell() -> String {
 }
 
 #[cfg(windows)]
-fn hidden_command(program: &str) -> std::process::Command {
+pub(crate) fn hidden_command(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut c = std::process::Command::new(program);
@@ -3828,7 +3846,7 @@ fn hidden_command(program: &str) -> std::process::Command {
 }
 
 #[cfg(not(windows))]
-fn hidden_command(program: &str) -> std::process::Command {
+pub(crate) fn hidden_command(program: &str) -> std::process::Command {
     std::process::Command::new(program)
 }
 
@@ -4630,6 +4648,33 @@ pub(crate) fn kill_session(s: &Arc<Session>) {
         }
         mark_killed(&s);
     });
+}
+
+pub(crate) fn run_release_tile(kind: &str, tile: &str) {
+    if let Some(s) = {
+        let key = run_key(kind, tile);
+        sessions().lock().unwrap().remove(&key)
+    } {
+        kill_session(&s);
+    }
+}
+
+pub(crate) fn live_session_cwds() -> Vec<(String, Vec<String>)> {
+    let list: Vec<Arc<Session>> = sessions().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    list.into_iter()
+        .filter(|s| !s.exited.load(Ordering::Relaxed))
+        .filter_map(|s| {
+            let cwds: Vec<String> = [
+                s.agent_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                s.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                s.run.as_ref().map(|r| r.cwd.clone()).filter(|c| !c.is_empty()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if cwds.is_empty() { None } else { Some((s.tile_id.clone(), cwds)) }
+        })
+        .collect()
 }
 
 pub(crate) fn run_stop(s: &Arc<Session>) {
@@ -5842,7 +5887,7 @@ async fn handle_ws(ws: WebSocketStream<TcpStream>, params: Params) {
     let mut seen_title = 0;
     let mut seen_clipboard = session.clipboard_dirty.load(Ordering::Relaxed);
     let mut tick =
-        tokio::time::interval(Duration::from_millis(if params.remote { 10 } else { 60 }));
+        tokio::time::interval(Duration::from_millis(if params.remote { 50 } else { 60 }));
     let mut claude = ClaudeTracker::default();
     let mut claude_tick = tokio::time::interval(Duration::from_millis(800));
     let mut last_frame = tokio::time::Instant::now();

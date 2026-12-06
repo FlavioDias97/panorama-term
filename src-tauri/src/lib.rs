@@ -1133,6 +1133,7 @@ pub fn run() {
             claude::claude_session_summary,
             pi::pi_session_summary,
             history::agent_history,
+            history::agent_history_search,
             ide::detect_ides,
             ide::open_in_ide
         ])

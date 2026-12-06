@@ -1,5 +1,88 @@
 # Changelog
 
+## [0.4.31]
+
+### Added
+- Conversations menu: search past sessions by title and content, across every session in the folder. Works for Claude, pi, Codex and opencode; Kimi and Antigravity match titles.
+
+## [0.4.30]
+
+### Fixed
+- Agent bar: no longer disappears while Claude compacts the conversation with /compact.
+- Recent tiles: reorder only when a new command runs.
+
+## [0.4.29]
+
+### Added
+- Usage: the status bar usage popover lists every account of a provider. Claude and Codex accounts show live usage; inactive Antigravity accounts show their last known usage.
+- Phone: images in the transcript now show in the phone chat.
+
+## [0.4.28]
+
+### Added
+- Accounts: switch the Claude, Codex or Antigravity account of an agent tile from the phone; the desktop restarts the tile and stays in sync.
+- Accounts: give any account a nickname, including the system Claude and Codex accounts, from Settings or the phone. Clear the name to go back to the email.
+- Context bar: measured against the auto-compact point instead of the full context window.
+
+## [0.4.27]
+
+### Added
+- Orchestration: finished runs clean up their worktrees and branches, and `orch gc` removes leftovers from older runs.
+
+### Fixed
+- Projects panel: clicking the "outside frame" warning now moves the tile into a full frame by growing it and pushing the rows below down, instead of leaving the tile outside.
+
+## [0.4.26]
+
+### Added
+- Phone: continue a past Claude or Codex conversation when opening a new terminal.
+- Phone: typing /resume in a Claude tile opens a list of past conversations to switch to.
+
+### Fixed
+- Phone: a compacted conversation shows a short "Conversation compacted" marker instead of the full summary as if you had sent it.
+
+## [0.4.25]
+
+### Added
+- Phone: stage, unstage, commit and push from the Git screen (push asks for confirmation).
+- Phone: search files by name across the project and preview images.
+- Phone: rename or close a tile, and mute notifications per tile.
+- Phone: per-device notification settings for "only when away from the computer" and sound.
+- The phone asks the computer which features it supports, so new controls stay hidden on older versions.
+
+## [0.4.24]
+
+### Added
+- Orchestration: accept a task by hand with `orch task-accept` or the Accept button on the board when its verification failed but the work is good.
+- The task card now tells the worker result apart from the verification result, showing the failed or timed-out check command.
+- The phone shows when Claude is compacting the conversation.
+- The phone receives the model label, file attachments, context usage and plan usage for each agent tile.
+
+### Fixed
+- Orchestration verify commands no longer always time out after a second brain instance started; a lost exit now fails fast with a clear message.
+- Worktree `link` entries work with repository paths written with forward slashes on Windows.
+- Phone notifications from the same tile replace each other instead of piling up.
+- Orchestration worker tiles no longer send phone notifications.
+
+## [0.4.23]
+
+### Fixed
+- With another Panorama client connected, closed tabs no longer reopen and switching tabs no longer jumps back to the previous one. Changes made on the host always win over older state from the client.
+- The active project, focused panel and selected tab are now kept per device instead of following the other connected client.
+- Terminals in the Projects view wait for the panel's real size before attaching, so they no longer start with the wrong dimensions.
+
+## [0.4.22]
+
+### Fixed
+- Closed tabs and terminals no longer come back in the Projects view when another Panorama client is connected to the same host.
+- Opening a file from a project that is not in the panel no longer adds an empty project; the file opens in the matching or active project.
+- The agent prompt bar no longer jumps onto a table while the agent is drawing one.
+
+## [0.4.21]
+
+### Performance
+- Remote host over the relay is much smoother: the host sends terminal frames at a steadier rate and uses more of the available relay bandwidth, removing the lag where typed text appeared slowly.
+
 ## [0.4.20]
 
 ### Added

@@ -11,7 +11,8 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::{seed_agent_binding, sessions, write_input};
 
-const AGENT_COMMANDS: &[(&str, &str)] = &[("claude", "claude"), ("codex", "codex")];
+const AGENT_COMMANDS: &[(&str, &str, &str)] =
+    &[("claude", "claude", "claude --resume"), ("codex", "codex", "codex resume")];
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(20);
 const SHELL_SETTLE: Duration = Duration::from_millis(800);
 const ID_ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -100,6 +101,18 @@ pub(crate) fn broadcast_agents_changed(agent_id: &str) {
     send_event(json!({ "t": "agents.changed", "agentId": agent_id }));
 }
 
+pub(crate) fn broadcast_accounts_changed() {
+    send_event(json!({ "t": "accounts.changed" }));
+}
+
+pub(crate) fn accounts_switch_broadcast(event: Value) -> bool {
+    if channel().receiver_count() == 0 {
+        return false;
+    }
+    send_event(event);
+    true
+}
+
 pub(crate) fn broadcast_orch_notify(event: Value) {
     send_event(event);
 }
@@ -161,7 +174,7 @@ pub(crate) fn new_tile_id() -> String {
     bytes.iter().map(|b| ID_ALPHABET[*b as usize % ID_ALPHABET.len()] as char).collect()
 }
 
-fn launch_agent(tile_id: String, command: &'static str) {
+fn launch_agent(tile_id: String, command: String) {
     tokio::spawn(async move {
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         while Instant::now() < deadline {
@@ -176,19 +189,26 @@ fn launch_agent(tile_id: String, command: &'static str) {
     });
 }
 
-pub fn open_tile(cwd: &str, agent: Option<&str>) -> Result<Value, String> {
+fn agent_command(name: &str, resume: Option<&str>) -> Result<String, String> {
+    let (_, start, resume_prefix) = AGENT_COMMANDS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .ok_or_else(|| format!("unknown agent {name}"))?;
+    match resume {
+        None => Ok(start.to_string()),
+        Some(id) if crate::orch::worker::valid_session_id(id) => Ok(format!("{resume_prefix} {id}")),
+        Some(_) => Err("invalid session id".into()),
+    }
+}
+
+pub fn open_tile(cwd: &str, agent: Option<&str>, resume: Option<&str>) -> Result<Value, String> {
     if !Path::new(cwd).is_dir() {
         return Err("folder not found".into());
     }
     let command = match agent {
+        None if resume.is_some() => return Err("resume needs an agent".into()),
         None => None,
-        Some(name) => Some(
-            AGENT_COMMANDS
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, cmd)| *cmd)
-                .ok_or_else(|| format!("unknown agent {name}"))?,
-        ),
+        Some(name) => Some(agent_command(name, resume)?),
     };
     if channel().receiver_count() == 0 {
         return Err("Panorama window is not open".into());
@@ -203,4 +223,52 @@ pub fn open_tile(cwd: &str, agent: Option<&str>) -> Result<Value, String> {
         launch_agent(tile_id.clone(), command);
     }
     Ok(json!({ "tileId": tile_id }))
+}
+
+pub fn rename_tile(tile_id: &str, title: &str) -> Result<Value, String> {
+    let title: String = title.trim().chars().take(120).collect();
+    let event = json!({ "t": "tile.rename", "tileId": tile_id, "title": title });
+    channel().send(event.to_string()).map_err(|_| "Panorama window is not open".to_string())?;
+    Ok(json!({}))
+}
+
+pub fn close_tile(tile_id: &str) -> Result<Value, String> {
+    let event = json!({ "t": "tile.close", "tileId": tile_id });
+    channel().send(event.to_string()).map_err(|_| "Panorama window is not open".to_string())?;
+    Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_change_events() {
+        let mut events = subscribe_events();
+        let tile_id = new_tile_id();
+        let title = format!("  {}  ", "é".repeat(121));
+        assert_eq!(rename_tile(&tile_id, &title), Ok(json!({})));
+        assert_eq!(close_tile(&tile_id), Ok(json!({})));
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let event: Value = serde_json::from_str(&event).unwrap();
+            if event["tileId"] == tile_id {
+                received.push(event);
+            }
+        }
+        assert_eq!(received, vec![
+            json!({ "t": "tile.rename", "tileId": tile_id, "title": "é".repeat(120) }),
+            json!({ "t": "tile.close", "tileId": tile_id }),
+        ]);
+    }
+
+    #[test]
+    fn agent_command_builds_resume_and_rejects_bad_ids() {
+        assert_eq!(super::agent_command("claude", None).unwrap(), "claude");
+        assert_eq!(super::agent_command("claude", Some("ab-12_c")).unwrap(), "claude --resume ab-12_c");
+        assert_eq!(super::agent_command("codex", Some("x1")).unwrap(), "codex resume x1");
+        assert!(super::agent_command("claude", Some("a; rm -rf")).is_err());
+        assert!(super::agent_command("claude", Some("-flag")).is_err());
+        assert!(super::agent_command("bash", None).is_err());
+    }
 }

@@ -36,6 +36,7 @@ mod presence;
 mod prompt;
 mod relay;
 mod pacer;
+mod usage;
 pub(crate) fn remote_pty_message_allowed(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()
@@ -78,6 +79,9 @@ struct Device {
     paired_at: u64,
     push_token: Option<String>,
     desktop: bool,
+    only_when_away: bool,
+    sound: bool,
+    muted_tiles: Vec<String>,
 }
 
 struct State {
@@ -145,6 +149,22 @@ fn state_path() -> Option<PathBuf> {
     Some(panorama_dir()?.join("mobile.json"))
 }
 
+fn device_from_json(d: &Value) -> Option<Device> {
+    let muted_tiles: Vec<String> = d["mutedTiles"].as_array().into_iter().flatten()
+        .filter_map(|v| v.as_str().map(str::to_string)).collect();
+    Some(Device {
+        id: d["id"].as_str()?.to_string(),
+        name: d["name"].as_str().unwrap_or("Phone").to_string(),
+        public_key: decode_fixed(d["publicKey"].as_str()?)?,
+        paired_at: d["pairedAt"].as_u64().unwrap_or(0),
+        push_token: d["pushToken"].as_str().map(str::to_string),
+        desktop: d["desktop"].as_bool().unwrap_or(false),
+        only_when_away: d["onlyWhenAway"].as_bool().unwrap_or(true),
+        sound: d["sound"].as_bool().unwrap_or(true),
+        muted_tiles: muted_tiles.into_iter().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect(),
+    })
+}
+
 fn load_state() -> State {
     let saved: Value = state_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -154,17 +174,7 @@ fn load_state() -> State {
     let devices = saved["devices"]
         .as_array()
         .map(|list| {
-            list.iter()
-                .filter_map(|d| {
-                    Some(Device {
-                        id: d["id"].as_str()?.to_string(),
-                        name: d["name"].as_str().unwrap_or("Phone").to_string(),
-                        public_key: decode_fixed(d["publicKey"].as_str()?)?,
-                        paired_at: d["pairedAt"].as_u64().unwrap_or(0),
-                        push_token: d["pushToken"].as_str().map(str::to_string),
-                        desktop: d["desktop"].as_bool().unwrap_or(false),
-                    })
-                })
+            list.iter().filter_map(device_from_json)
                 .collect()
         })
         .unwrap_or_default();
@@ -201,6 +211,9 @@ fn save_state(st: &State) {
                 "pairedAt": d.paired_at,
                 "pushToken": d.push_token,
                 "desktop": d.desktop,
+                "onlyWhenAway": d.only_when_away,
+                "sound": d.sound,
+                "mutedTiles": d.muted_tiles,
             })
         })
         .collect();
@@ -488,6 +501,9 @@ fn pair_device(public_key: [u8; 32], code: &str, name: &str, desktop: bool) -> O
         paired_at: now_ms(),
         push_token: None,
         desktop,
+        only_when_away: true,
+        sound: true,
+        muted_tiles: Vec::new(),
     };
     let id = device.id.clone();
     st.devices.push(device);
@@ -829,6 +845,7 @@ fn merge_tiles(
                     .clone()
                     .or_else(|| workers.get(c.id.as_str()).and_then(|w| w.worktree.clone()))
                     .or_else(|| c.cwd.clone());
+                let account = sv.agent.as_deref().map(|a| crate::accounts::tile_account_json(&c.id, a)).unwrap_or(Value::Null);
                 result.push(json!({
                     "tileId": c.id,
                     "type": c.tile_type,
@@ -848,6 +865,7 @@ fn merge_tiles(
                     "order": order,
                     "workspace": workspace,
                     "worker": worker,
+                    "account": account,
                 }));
             } else {
                 let binding = read_binding_rec(&c.id);
@@ -859,6 +877,7 @@ fn merge_tiles(
                         .and_then(|t| t.as_u64())
                         .or_else(|| transcript_mtime_ms(b))
                 });
+                let account = agent.as_deref().map(|a| crate::accounts::tile_account_json(&c.id, a)).unwrap_or(Value::Null);
                 result.push(json!({
                     "tileId": c.id,
                     "type": c.tile_type,
@@ -878,6 +897,7 @@ fn merge_tiles(
                     "order": order,
                     "workspace": workspace,
                     "worker": Value::Null,
+                    "account": account,
                 }));
             }
         } else {
@@ -921,6 +941,7 @@ fn merge_tiles(
             .cwd
             .clone()
             .or_else(|| workers.get(sv.tile_id.as_str()).and_then(|w| w.worktree.clone()));
+        let account = sv.agent.as_deref().map(|a| crate::accounts::tile_account_json(&sv.tile_id, a)).unwrap_or(Value::Null);
         result.push(json!({
             "tileId": sv.tile_id,
             "type": Value::Null,
@@ -940,6 +961,7 @@ fn merge_tiles(
             "order": Value::Null,
             "workspace": Value::Null,
             "worker": worker,
+            "account": account,
         }));
     }
 
@@ -970,6 +992,14 @@ fn agent_statuses() -> MutexGuard<'static, HashMap<String, Value>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn agent_compactings() -> MutexGuard<'static, HashMap<String, bool>> {
+    static COMPACTING: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    COMPACTING
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn record_status(tile_id: &str, status: &Value) {
     if !status.is_string() {
         return;
@@ -979,13 +1009,95 @@ pub fn record_status(tile_id: &str, status: &Value) {
     }
     if status == "exited" {
         agent_statuses().remove(tile_id);
+        agent_compactings().remove(tile_id);
         return;
     }
     agent_statuses().insert(tile_id.to_string(), status.clone());
 }
 
+pub fn record_compacting(tile_id: &str, compacting: bool) {
+    if compacting {
+        agent_compactings().insert(tile_id.to_string(), true);
+    } else {
+        agent_compactings().remove(tile_id);
+    }
+}
+
 fn agent_status(tile_id: &str) -> Value {
     agent_statuses().get(tile_id).cloned().unwrap_or(Value::Null)
+}
+
+fn agent_compacting(tile_id: &str) -> bool {
+    agent_compactings().get(tile_id).copied().unwrap_or(false)
+}
+
+pub(crate) fn model_label_from(model_id: &str, catalog: Option<&Vec<Value>>) -> String {
+    let base_id = model_id.split('[').next().unwrap_or(model_id).to_lowercase();
+    let is_1m = model_id.to_lowercase().contains("[1m]");
+    let entry = catalog.and_then(|c| {
+        c.iter().find(|e| e["id"].as_str().map_or(false, |id| id == base_id))
+    });
+    if let Some(entry) = entry {
+        let name = entry["name"].as_str().unwrap_or(model_id);
+        let ctx_window = entry["contextWindow"].as_u64();
+        const OPTIONAL_1M: &[&str] = &["claude-opus-4-6", "claude-sonnet-4-6"];
+        let is_optional_1m = OPTIONAL_1M.contains(&base_id.as_str());
+        let context = if is_optional_1m {
+            Some(if is_1m { "1M" } else { "200k" }.to_string())
+        } else {
+            match ctx_window {
+                None => if is_1m { Some("1M".to_string()) } else { None },
+                Some(w) if w >= 1_000_000 => Some("1M".to_string()),
+                Some(w) => Some(format!("{}k", (w + 500) / 1000)),
+            }
+        };
+        match context {
+            Some(c) => format!("{name} \u{00b7} {c}"),
+            None => name.to_string(),
+        }
+    } else {
+        model_id.to_string()
+    }
+}
+
+fn agent_model_label(tile_id: &str) -> Value {
+    let Some(session) = lookup(tile_id) else { return Value::Null; };
+    let state = session.agent_state.lock().unwrap_or_else(|e| e.into_inner());
+    let model_id = match state.get("model").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => return Value::Null,
+    };
+    let catalog = state.get("modelCatalog").and_then(|v| v.as_array());
+    Value::String(model_label_from(&model_id, catalog))
+}
+
+fn agent_effort(tile_id: &str) -> Value {
+    let Some(session) = lookup(tile_id) else { return Value::Null; };
+    let state = session.agent_state.lock().unwrap_or_else(|e| e.into_inner());
+    state.get("effort").cloned().unwrap_or(Value::Null)
+}
+
+fn agent_context(tile_id: &str) -> Value {
+    let Some(session) = lookup(tile_id) else { return Value::Null; };
+    let state = session.agent_state.lock().unwrap_or_else(|e| e.into_inner());
+    context_view(&state)
+}
+
+fn context_view(state: &serde_json::Map<String, Value>) -> Value {
+    let tokens = state.get("contextTokens").cloned().unwrap_or(Value::Null);
+    let mut percent = state.get("contextPercent").cloned().unwrap_or(Value::Null);
+    let mut window = state.get("contextWindow").cloned().unwrap_or(Value::Null);
+    if tokens.is_null() && percent.is_null() && window.is_null() {
+        return Value::Null;
+    }
+    let compact_at = state.get("compactAt").and_then(Value::as_f64).filter(|t| *t > 0.0);
+    if let (Some(at), Some(used)) = (compact_at, tokens.as_f64()) {
+        percent = Value::from((used / at * 100.0).round());
+        if let Some(w) = state.get("compactWindow").filter(|w| w.as_u64().is_some()) {
+            window = w.clone();
+        }
+    }
+    serde_json::json!({ "tokens": tokens, "percent": percent, "window": window })
 }
 
 fn has_devices() -> bool {
@@ -1011,12 +1123,16 @@ fn prompt_push(view: &Value) -> Value {
 }
 
 pub fn agent_event(tile_id: &str, event: &str, evt: &Value) -> Option<String> {
+    let worker = crate::orch::worker_tiles().contains_key(tile_id);
     match event {
         "permission" if has_devices() => {
             let view = prompt::open(tile_id, evt);
-            notify(tile_id, &prompt_title(&view), Some(&view));
+            if !worker {
+                notify(tile_id, &prompt_title(&view), Some(&view));
+            }
             view["id"].as_str().map(str::to_string)
         }
+        "stop" if worker => None,
         "stop" => {
             let title = if evt["agent"].as_str() == Some("codex") {
                 "Codex finished"
@@ -1076,16 +1192,29 @@ fn tile_project(tile_id: &str) -> String {
         .to_string()
 }
 
+fn push_devices<'a>(devices: &'a [Device], tile_id: &str, desktop_in_use: bool) -> Vec<(&'a str, bool)> {
+    devices.iter()
+        .filter(|d| !d.muted_tiles.iter().any(|tile| tile == tile_id) && !(d.only_when_away && desktop_in_use))
+        .filter_map(|d| d.push_token.as_deref().map(|token| (token, d.sound)))
+        .collect()
+}
+
+fn set_push_sound(msg: &mut Value, sound: bool) {
+    if sound {
+        msg["sound"] = json!("default");
+    }
+}
+
 fn notify(tile_id: &str, title: &str, prompt: Option<&Value>) {
-    let (tokens, host_key) = {
+    let (devices, host_key) = {
         let st = state();
         if !st.enabled {
             return;
         }
-        let tokens: Vec<String> = st.devices.iter().filter_map(|d| d.push_token.clone()).collect();
-        (tokens, b64().encode(server_public_key(&st)))
+        (st.devices.clone(), b64().encode(server_public_key(&st)))
     };
-    if tokens.is_empty() || presence::desktop_in_use() {
+    let devices = push_devices(&devices, tile_id, presence::desktop_in_use());
+    if devices.is_empty() {
         return;
     }
     let project = tile_project(tile_id);
@@ -1094,18 +1223,19 @@ fn notify(tile_id: &str, title: &str, prompt: Option<&Value>) {
     let agent = read_binding_rec(tile_id)
         .and_then(|b| b["agent"].as_str().map(String::from))
         .unwrap_or_else(|| "claude".into());
-    let messages: Vec<Value> = tokens
+    let messages: Vec<Value> = devices
         .iter()
-        .map(|to| {
+        .map(|(to, sound)| {
             let mut msg = json!({
                 "to": to,
                 "title": title,
                 "body": body,
-                "sound": "default",
                 "priority": "high",
                 "channelId": PUSH_CHANNEL,
                 "tag": tile_id,
+                "collapseId": tile_id,
                 "data": {
+                    "tag": tile_id,
                     "hostKey": host_key,
                     "tileId": tile_id,
                     "title": project,
@@ -1114,6 +1244,7 @@ fn notify(tile_id: &str, title: &str, prompt: Option<&Value>) {
                     "kind": extra["kind"],
                 },
             });
+            set_push_sound(&mut msg, *sound);
             if extra["categoryId"].is_string() {
                 msg["categoryId"] = extra["categoryId"].clone();
             }
@@ -1211,7 +1342,11 @@ struct ChatCursor {
     session_id: String,
     offset: u64,
     status: Value,
+    compacting: bool,
     prompt: Value,
+    model: Value,
+    effort: Value,
+    context: Value,
 }
 
 fn transcript_for(tile_id: &str) -> Result<(String, Option<PathBuf>), String> {
@@ -1236,11 +1371,19 @@ fn chat_update(tile_id: &str, cursor: Option<&ChatCursor>) -> Result<(ChatCursor
             offset: offset.unwrap_or(0),
         },
     };
+    let model = agent_model_label(tile_id);
+    let effort = agent_effort(tile_id);
+    let context = agent_context(tile_id);
+    let compacting = agent_compacting(tile_id);
     let next = ChatCursor {
         session_id: session_id.clone(),
         offset: chunk.offset,
         status: agent_status(tile_id),
+        compacting,
         prompt: prompt::current(tile_id),
+        model: model.clone(),
+        effort: effort.clone(),
+        context: context.clone(),
     };
     let body = json!({
         "sessionId": session_id,
@@ -1248,7 +1391,11 @@ fn chat_update(tile_id: &str, cursor: Option<&ChatCursor>) -> Result<(ChatCursor
         "offset": chunk.offset,
         "items": chunk.items,
         "status": next.status,
+        "compacting": compacting,
         "prompt": next.prompt,
+        "model": model,
+        "effort": effort,
+        "context": context,
     });
     Ok((next, body))
 }
@@ -1263,7 +1410,11 @@ fn chat_changed(tile_id: &str, cursor: &ChatCursor) -> bool {
     session_id != cursor.session_id
         || grown
         || agent_status(tile_id) != cursor.status
+        || agent_compacting(tile_id) != cursor.compacting
         || prompt::current(tile_id) != cursor.prompt
+        || agent_model_label(tile_id) != cursor.model
+        || agent_effort(tile_id) != cursor.effort
+        || agent_context(tile_id) != cursor.context
 }
 
 fn subscribe_chat(p: &Value, subs: &mut Subs) -> Result<Value, String> {
@@ -1280,6 +1431,26 @@ fn subscribe_chat(p: &Value, subs: &mut Subs) -> Result<Value, String> {
     subs.live_seen.insert(tile_id.to_string(), live.clone());
     body["live"] = live;
     Ok(body)
+}
+
+async fn agent_history(p: &Value) -> Result<Value, String> {
+    let tile_id = p["tileId"].as_str();
+    let binding = tile_id.and_then(read_binding_rec);
+    let agent = match p["agent"].as_str() {
+        Some(agent) => agent.to_string(),
+        None => binding.as_ref().and_then(|b| b["agent"].as_str()).ok_or("tile has no agent")?.to_string(),
+    };
+    let cwd = match p["cwd"].as_str() {
+        Some(cwd) => cwd.to_string(),
+        None => {
+            let tile_id = tile_id.ok_or("missing cwd or tileId")?;
+            tile_cwd(tile_id).or_else(|e| {
+                binding.as_ref().and_then(|b| b["cwd"].as_str()).map(String::from).ok_or(e)
+            })?
+        }
+    };
+    crate::service_bridge::call("agent_history", json!({ "agent": agent, "cwd": cwd, "tileId": tile_id }))
+        .await
 }
 
 fn tile_cwd(tile_id: &str) -> Result<String, String> {
@@ -1342,8 +1513,27 @@ fn stop_run(tile_id: &str, kind: &str) {
     }
 }
 
+const METHODS: &[&str] = &[
+    "caps", "ping", "host.call", "tiles.list", "tile.open", "tile.rename", "tile.close",
+    "run.list", "run.start", "run.stop", "git.status", "git.diff", "git.stage", "git.unstage",
+    "git.commit", "git.push", "fs.list", "fs.read", "fs.search", "fs.image", "term.subscribe",
+    "term.unsubscribe", "chat.subscribe", "chat.unsubscribe", "chat.image", "term.input", "agent.answer",
+    "agent.attach", "agent.send", "push.register", "push.prefs", "push.setPrefs", "push.mute",
+    "agent.usage", "agent.history", "accounts.list", "accounts.switch", "accounts.rename",
+];
+
+async fn accounts_call(cmd: &str, body: Value) -> Result<Value, String> {
+    let raw = crate::accounts::handle(cmd, body.to_string().as_bytes()).await;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if v["ok"].as_bool() == Some(true) {
+        return Ok(v);
+    }
+    Err(v["error"]["message"].as_str().unwrap_or("accounts error").to_string())
+}
+
 async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, String> {
     match method {
+        "caps" => Ok(json!({ "methods": METHODS })),
         "ping" => Ok(json!({})),
         "host.call" => {
             if !desktop_allowed(&subs.device_id) {
@@ -1357,7 +1547,10 @@ async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, Str
         }
 
         "tiles.list" => Ok(tiles_json().await),
-        "tile.open" => ui::open_tile(str_param(p, "cwd")?, p["agent"].as_str()),
+        "tile.open" => ui::open_tile(str_param(p, "cwd")?, p["agent"].as_str(), p["resume"].as_str()),
+        "agent.history" => agent_history(p).await,
+        "tile.rename" => ui::rename_tile(str_param(p, "tileId")?, str_param(p, "title")?),
+        "tile.close" => ui::close_tile(str_param(p, "tileId")?),
         "run.list" => run_overview(str_param(p, "tileId")?).await,
         "run.start" => {
             let tile_id = str_param(p, "tileId")?;
@@ -1377,6 +1570,30 @@ async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, Str
             let path = str_param(p, "path")?.to_string();
             blocking(move || git_glance::diff_json(&cwd, &path)).await
         }
+        "git.stage" | "git.unstage" => {
+            let cwd = tile_cwd(str_param(p, "tileId")?)?;
+            let paths = match p.get("paths") {
+                None => None,
+                Some(value) => Some(value.as_array().ok_or("invalid paths")?.iter()
+                    .map(|path| path.as_str().map(str::to_string).ok_or("invalid path".to_string()))
+                    .collect::<Result<Vec<_>, _>>()?),
+            };
+            let all = match p.get("all") {
+                None => false,
+                Some(value) => value.as_bool().ok_or("invalid all")?,
+            };
+            let unstage = method == "git.unstage";
+            blocking(move || git_glance::stage_json(&cwd, paths, all, unstage)).await
+        }
+        "git.commit" => {
+            let cwd = tile_cwd(str_param(p, "tileId")?)?;
+            let message = str_param(p, "message")?.to_string();
+            blocking(move || git_glance::commit_json(&cwd, &message)).await
+        }
+        "git.push" => {
+            let cwd = tile_cwd(str_param(p, "tileId")?)?;
+            blocking(move || git_glance::push_json(&cwd)).await
+        }
         "fs.list" => {
             let (cwd, path) = file_scope(str_param(p, "tileId")?, p["path"].as_str().unwrap_or_default()).await?;
             blocking(move || files::list_json(&cwd, &path)).await
@@ -1384,6 +1601,16 @@ async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, Str
         "fs.read" => {
             let (cwd, path) = file_scope(str_param(p, "tileId")?, str_param(p, "path")?).await?;
             blocking(move || files::read_json(&cwd, &path)).await
+        }
+        "fs.search" => {
+            let (cwd, _) = file_scope(str_param(p, "tileId")?, "").await?;
+            let query = str_param(p, "query")?.to_string();
+            let limit = p["limit"].as_u64().unwrap_or(100).min(200) as usize;
+            blocking(move || files::search_json(&cwd, &query, limit)).await
+        }
+        "fs.image" => {
+            let (cwd, path) = file_scope(str_param(p, "tileId")?, str_param(p, "path")?).await?;
+            blocking(move || files::image_json(&cwd, &path)).await
         }
         "term.subscribe" => {
             let tile_id = str_param(p, "tileId")?;
@@ -1419,6 +1646,13 @@ async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, Str
             Ok(json!({}))
         }
         "chat.subscribe" => subscribe_chat(p, subs),
+        "chat.image" => {
+            let (_, path) = transcript_for(str_param(p, "tileId")?)?;
+            let path = path.ok_or("tile has no transcript")?;
+            let image_ref = str_param(p, "ref")?.to_string();
+            let offset = p["offset"].as_u64().unwrap_or(0) as usize;
+            blocking(move || chat::image_chunk(&path, &image_ref, offset)).await
+        }
         "chat.unsubscribe" => {
             let tile_id = str_param(p, "tileId")?;
             subs.chats.remove(tile_id);
@@ -1438,16 +1672,19 @@ async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, Str
             Ok(json!({}))
         }
         "agent.attach" => {
-            let data = str_param(p, "data")?.to_string();
-            let mime = str_param(p, "mime")?.to_string();
-            blocking(move || attach::save(&data, &mime)).await
+            let p = p.clone();
+            blocking(move || attach::save(&p)).await
         }
         "agent.send" => {
             let images: Vec<String> = p["images"]
                 .as_array()
                 .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            attach::send(str_param(p, "tileId")?, str_param(p, "text")?, &images).await?;
+            let files: Vec<String> = p["files"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            attach::send(str_param(p, "tileId")?, str_param(p, "text")?, &images, &files).await?;
             Ok(json!({}))
         }
         "push.register" => {
@@ -1456,6 +1693,67 @@ async fn dispatch(method: &str, p: &Value, subs: &mut Subs) -> Result<Value, Str
                 return Err("invalid push token".into());
             }
             register_push(&subs.device_id, token);
+            Ok(json!({}))
+        }
+        "push.prefs" | "push.setPrefs" | "push.mute" => {
+            let only_when_away = if method == "push.setPrefs" && !p["onlyWhenAway"].is_null() {
+                Some(p["onlyWhenAway"].as_bool().ok_or("invalid onlyWhenAway")?)
+            } else { None };
+            let sound = if method == "push.setPrefs" && !p["sound"].is_null() {
+                Some(p["sound"].as_bool().ok_or("invalid sound")?)
+            } else { None };
+            let mute = if method == "push.mute" {
+                Some((str_param(p, "tileId")?, p["muted"].as_bool().ok_or("invalid muted")?))
+            } else { None };
+            let mut st = state();
+            let device = st.devices.iter_mut().find(|d| d.id == subs.device_id).ok_or("device not found")?;
+            if let Some(value) = only_when_away { device.only_when_away = value; }
+            if let Some(value) = sound { device.sound = value; }
+            if let Some((tile, muted)) = mute {
+                if muted && !device.muted_tiles.iter().any(|id| id == tile) {
+                    device.muted_tiles.push(tile.to_string());
+                    if device.muted_tiles.len() > 500 { device.muted_tiles.remove(0); }
+                } else if !muted {
+                    device.muted_tiles.retain(|id| id != tile);
+                }
+            }
+            let result = json!({ "onlyWhenAway": device.only_when_away, "sound": device.sound, "mutedTiles": device.muted_tiles });
+            if method != "push.prefs" { save_state(&st); }
+            Ok(result)
+        }
+        "agent.usage" => {
+            let tile_id = str_param(p, "tileId")?.to_string();
+            let fresh = p["fresh"].as_bool().unwrap_or(false);
+            blocking(move || usage::get(&tile_id, fresh)).await
+        }
+        "accounts.list" => {
+            let mut v = accounts_call("list", json!({})).await?;
+            if let Some(obj) = v.as_object_mut() { obj.remove("ok"); }
+            Ok(v)
+        }
+        "accounts.switch" => {
+            let tile_id = str_param(p, "tileId")?.to_string();
+            let agent = str_param(p, "agent")?.to_string();
+            let id = str_param(p, "id")?.to_string();
+            let event = if agent == "claude" || agent == "codex" {
+                accounts_call("tile-set", json!({ "tileId": tile_id, "agent": agent, "id": id })).await?;
+                json!({ "t": "accounts.switch", "agent": agent, "id": id, "tileId": tile_id })
+            } else if agent == "antigravity" {
+                let v = accounts_call("activate", json!({ "agent": agent, "id": id })).await?;
+                let tiles = v.get("tiles").cloned().unwrap_or_else(|| json!([]));
+                json!({ "t": "accounts.switch", "agent": agent, "id": id, "tiles": tiles })
+            } else {
+                return Err(format!("unknown agent: {agent}"));
+            };
+            let mut event = event;
+            event["label"] = crate::accounts::tile_account_json(&tile_id, &agent)["label"].clone();
+            Ok(json!({ "restarted": ui::accounts_switch_broadcast(event) }))
+        }
+        "accounts.rename" => {
+            let agent = str_param(p, "agent")?;
+            let id = str_param(p, "id")?;
+            let label = p["label"].as_str().unwrap_or("");
+            accounts_call("rename", json!({"agent": agent, "id": id, "label": label})).await?;
             Ok(json!({}))
         }
         _ => Err(format!("unknown method {method}")),
@@ -1487,6 +1785,8 @@ async fn push_chats(tx: &mut Tx, chan: &mut Channel, subs: &mut Subs, pacer: &mu
         let quiet = next.session_id == cursor.session_id
             && next.status == cursor.status
             && next.prompt == cursor.prompt
+            && next.model == cursor.model
+            && next.effort == cursor.effort
             && body["items"] == json!([]);
         *cursor = next;
         if quiet {
@@ -1564,7 +1864,7 @@ async fn before_deadline<T>(deadline: tokio::time::Instant, future: impl std::fu
 }
 
 async fn serve(mut tx: Tx, mut rx: Rx, mut chan: Channel, device_id: String, relay: bool) {
-    let mut pacer = relay.then(|| pacer::Pacer::new(640_000, 256 * 1024));
+    let mut pacer = relay.then(|| pacer::Pacer::new(950_000, 256 * 1024));
     static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let session_id = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let desktop = desktop_allowed(&device_id);
@@ -1695,6 +1995,23 @@ async fn serve_session(mut tx: Tx, mut rx: Rx, relay: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mobile_caps_match_dispatch() {
+        let source = include_str!("mobile.rs");
+        let dispatch = source.split("async fn dispatch(method:").nth(1).unwrap()
+            .split("async fn reply_for(").next().unwrap();
+        let mut arms: Vec<&str> = dispatch.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                line.starts_with('"').then(|| line.split(" =>").next().unwrap())
+            })
+            .flat_map(|arm| arm.split(" | ").map(|name| name.trim_matches('"')))
+            .collect();
+        let mut methods = super::METHODS.to_vec();
+        arms.sort_unstable();
+        methods.sort_unstable();
+        assert_eq!(methods, arms);
+    }
     #[tokio::test]
     async fn blocked_send_obeys_deadline() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
@@ -1783,6 +2100,29 @@ mod tests {
         record_live(br#"{"tileId":"live-test","turnId":"b","seq":1,"text":"next turn"}"#);
         assert_eq!(live_snapshot("live-test").unwrap()["text"], "next turn");
         assert!(live_snapshot("live-test").unwrap().get("tileId").is_none());
+    }
+
+    #[test]
+    fn push_device_defaults_and_filtering() {
+        let saved = json!({ "id": "one", "publicKey": b64().encode([0u8; 32]), "pushToken": "one" });
+        let mut one = device_from_json(&saved).unwrap();
+        assert!(one.only_when_away && one.sound && one.muted_tiles.is_empty());
+        let mut two = one.clone();
+        two.push_token = Some("two".into());
+        two.only_when_away = false;
+        two.sound = false;
+        let mut three = two.clone();
+        three.push_token = Some("three".into());
+        three.muted_tiles.push("tile".into());
+        one.muted_tiles.push("other".into());
+        let devices = vec![one, two, three];
+        assert_eq!(push_devices(&devices, "tile", true), vec![("two", false)]);
+        assert_eq!(push_devices(&devices, "tile", false), vec![("one", true), ("two", false)]);
+        let mut msg = json!({});
+        set_push_sound(&mut msg, false);
+        assert!(msg.get("sound").is_none());
+        set_push_sound(&mut msg, true);
+        assert_eq!(msg["sound"], "default");
     }
 
     #[test]
@@ -1943,5 +2283,53 @@ mod tests {
         }];
         let result = merge_tiles(&sessions, &[], &workers);
         assert_eq!(result[0]["cwd"], "/worktree");
+    }
+
+    #[test]
+    fn context_view_measures_against_compaction_point() {
+        let state = |v: Value| v.as_object().cloned().unwrap();
+        let base = json!({ "contextTokens": 183500, "contextPercent": 18, "contextWindow": 1_000_000 });
+        assert_eq!(context_view(&state(base.clone())), json!({ "tokens": 183500, "percent": 18, "window": 1_000_000 }));
+
+        let mut compacting = base.clone();
+        compacting["compactWindow"] = json!(400_000);
+        compacting["compactAt"] = json!(367_000);
+        assert_eq!(context_view(&state(compacting)), json!({ "tokens": 183500, "percent": 50.0, "window": 400_000 }));
+
+        let mut off = base;
+        off["compactWindow"] = json!(1_000_000);
+        off["compactAt"] = json!(0);
+        assert_eq!(context_view(&state(off)), json!({ "tokens": 183500, "percent": 18, "window": 1_000_000 }));
+    }
+
+    #[test]
+    fn model_label_uses_catalog_name_and_context() {
+        let catalog = vec![
+            json!({ "id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "contextWindow": 200000u64 }),
+            json!({ "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "contextWindow": 1_000_000u64 }),
+            json!({ "id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "contextWindow": 48000u64 }),
+        ];
+        let cat = Some(&catalog);
+
+        assert_eq!(model_label_from("claude-sonnet-4-6", cat), "Claude Sonnet 4.6 \u{00b7} 200k");
+        assert_eq!(model_label_from("claude-sonnet-4-6[1m]", cat), "Claude Sonnet 4.6 \u{00b7} 1M");
+        assert_eq!(model_label_from("claude-opus-5-5", cat), "Claude Opus 5.5 \u{00b7} 1M");
+        assert_eq!(model_label_from("claude-haiku-4-5", cat), "Claude Haiku 4.5 \u{00b7} 48k");
+        assert_eq!(model_label_from("unknown-model", cat), "unknown-model");
+        assert_eq!(model_label_from("claude-sonnet-4-6", None), "claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn compacting_set_clear_and_exited_cleanup() {
+        let tile = "tile-compact-test";
+        assert!(!agent_compacting(tile));
+        record_compacting(tile, true);
+        assert!(agent_compacting(tile));
+        record_compacting(tile, false);
+        assert!(!agent_compacting(tile));
+        record_compacting(tile, true);
+        assert!(agent_compacting(tile));
+        record_status(tile, &serde_json::json!("exited"));
+        assert!(!agent_compacting(tile));
     }
 }

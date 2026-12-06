@@ -25,6 +25,7 @@ let toolDialog = false
 let commandDialog = false
 let elicitDialog = false
 let mainTurn = false
+let postChain: Promise<void> = Promise.resolve()
 const subagentStart = new Map<string, number>()
 const subagentTool = new Map<string, string>()
 // What each running subagent did last (tool and its main argument), newest last, for the tasks tile.
@@ -42,6 +43,7 @@ const endedAgents = new Map<string, AgentRow & { status: string }>()
 const AGENT_ENDS = new Set(['completed', 'failed', 'killed'])
 let lastSubagents = '[]'
 let lastView: string | undefined
+let lastCompaction = ''
 
 type ShellRow = { id: string; command: string; description?: string; outputFile?: string; startedAt: number; monitor?: true }
 // Background shells and monitors by task id. A call moved to the background keeps its row and id.
@@ -73,7 +75,13 @@ async function sidecarUrl($: EngineInterface, path: string) {
   return `http://127.0.0.1:${port}${path}${sep}tileId=${encodeURIComponent(tileId)}`
 }
 
-async function post($: EngineInterface, state: Record<string, unknown>) {
+function post($: EngineInterface, state: Record<string, unknown>) {
+  const sent = postChain.then(() => sendStatus($, state))
+  postChain = sent.catch(() => {})
+  return sent
+}
+
+async function sendStatus($: EngineInterface, state: Record<string, unknown>) {
   const tileId = await $.env.get('PANORAMA_TILE_ID')
   if (!tileId) return
   const port = (await $.env.get('PANORAMA_SIDECAR_PORT')) ?? '9777'
@@ -340,6 +348,19 @@ async function reportStatus($: EngineInterface, extra: Record<string, unknown> =
   })
 }
 
+async function reportCompaction($: EngineInterface) {
+  const { breakdown } = (await $.session.usage({ breakdown: 'summary' })).context
+  if (!breakdown) return
+  const figures = {
+    compactWindow: breakdown.rawMaxTokens,
+    compactAt: breakdown.isAutoCompactEnabled ? (breakdown.autoCompactThreshold ?? 0) : 0,
+  }
+  const key = JSON.stringify(figures)
+  if (key === lastCompaction) return
+  lastCompaction = key
+  await post($, figures)
+}
+
 async function configuredEffort($: EngineInterface) {
   const model = await $.session.model()
   const perModel = (await $.settings.read({ key: 'modelSettings' })) as Record<string, { effortLevel?: string }> | undefined
@@ -418,6 +439,7 @@ export const register: Register = (on) => {
     await reportCatalog($)
     lastSubagents = '[]'
     lastView = ''
+    lastCompaction = ''
     shells.clear()
     endedShells.clear()
     calls.clear()
@@ -434,6 +456,7 @@ export const register: Register = (on) => {
       })
     }
     await reportStatus($, { status: 'idle', dialog: false, subagents: [], shells: [], viewing: '', effort: await configuredEffort($) })
+    await reportCompaction($)
     return started
   })
 
@@ -467,7 +490,7 @@ export const register: Register = (on) => {
   })
 
   on('command.run', async ($, e, next) => {
-    if (e.origin.kind !== 'plugin') {
+    if (e.origin.kind !== 'plugin' && e.command !== 'compact') {
       commandDialog = true
       void $.clock.after(COMMAND_DIALOG_MS, () => {
         if (commandDialog) void post($, { dialog: true })
@@ -479,6 +502,7 @@ export const register: Register = (on) => {
     if (e.command === 'effort' && EFFORT_LEVELS.includes(level)) await post($, { effort: level })
     await reportCatalog($)
     await reportStatus($)
+    await reportCompaction($)
     return result
   })
 
@@ -501,6 +525,14 @@ export const register: Register = (on) => {
 
   on('session.compact', async ($, e, next) => {
     await closeCommandDialog($)
+    if (e.trigger === 'manual' || e.trigger === 'auto') {
+      await post($, { compacting: true })
+      try {
+        return await next(e)
+      } finally {
+        await post($, { compacting: false })
+      }
+    }
     return next(e)
   })
 
@@ -566,6 +598,7 @@ export const register: Register = (on) => {
     await reportSubagents($)
     await post($, { status: (await agentsActive($)) ? 'busy' : 'idle', dialog: dialogOpen() })
     await reportStatus($)
+    await reportCompaction($)
     return done
   })
 
@@ -577,7 +610,9 @@ export const register: Register = (on) => {
 
   on('classic.PostModelSwitch', async ($, e, next) => {
     await reportStatus($, { model: e.to_model, effort: await configuredEffort($) })
-    return next(e)
+    const switched = await next(e)
+    await reportCompaction($)
+    return switched
   })
 
   on('classic.PermissionRequest', async ($, e, next) => {

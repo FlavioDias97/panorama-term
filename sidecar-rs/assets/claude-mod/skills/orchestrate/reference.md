@@ -198,6 +198,7 @@ Retry and other task changes:
 {cli} orch retry       --run-id <run> --task-id t2
 {cli} orch task-update --run-id <run> --task-id t2 --spec "<clearer spec>"
 {cli} orch verify      --run-id <run> --task-id t2
+{cli} orch task-accept --run-id <run> --task-id t2 --note "<what you verified>"
 ```
 
 - `retry` only works on a `failed` task. The router picks the candidate from the list; it may wait
@@ -205,6 +206,10 @@ Retry and other task changes:
 - `task-update` also takes `--acceptance`, `--verify`, `--escalation`, `--profile`, `--status` and
   `--result`.
 - `verify` runs the checks again on the latest attempt.
+- `task-accept` manually completes a task when the worker reported success but brain verification
+  failed for an environment reason and you verified by hand. It completes the task and closes the
+  worker terminal. Use it on a `failed` task whose latest dispatch is `reported`, or on a `review`
+  or `verifying` task.
 
 When `maxAttempts` quality attempts are spent, stop retrying. Tell the user what failed and why.
 When `maxOperationalAttempts` is spent the task waits for you (`intervention`).
@@ -269,7 +274,6 @@ The user may not know this vocabulary. Plain words, short sentences.
 
 ```
 {cli} orch report --run-id <run> --format markdown
-{cli} orch worktree-clean --run-id <run>
 {cli} orch run-set-status --run-id <run> --status completed
 ```
 
@@ -282,18 +286,38 @@ Show the user the report:
 Costs in the report are what each agent CLI reports at API prices. On a subscription they are not
 real spend: say so.
 
-`worktree-clean` closes the worker terminals itself, so there is no need to run `worker-release`
-first. It removes merged worktrees and abandoned ones without commits. It keeps a worktree when its
-attempt is still running, when it has uncommitted changes (often a dead attempt that a retry
-replaced), or when its branch is unmerged. Do not force-remove what it keeps. List each kept path
-and its reason for the user to decide.
+`run-set-status completed` closes worker terminals, removes worktrees, and deletes `orch/<run>/*`
+branches. The integration branch is kept until its commits are in the base branch, then removed
+by a brain check that runs every 5 minutes. Dirty worktrees are saved as patches under the run directory
+before removal. `worktree-clean` is no longer needed before completing.
+
+For a cancelled run, pass `--keep-worktrees` to skip removal of worktrees and branches. The
+`keepFailedRuns` setting in orchestration settings has the same effect for all cancelled runs.
+
+To clean up older completed runs whose branches and worktrees were not removed:
+
+```
+{cli} orch gc
+{cli} orch gc --dry-run
+{cli} orch gc --force
+```
+
+`gc` removes merged and losing-attempt worktrees and branches for the given repo (defaults to the
+cwd repo). Pass `--dry-run` to preview. Pass `--force` to remove dirty worktrees after saving a
+patch. It stops any processes running in the worktrees before removing them.
+
+Do not force-remove what `run-set-status` keeps. List each kept path and its reason for the user.
+
+Never merge into the user's branch. Integration merges only into the run's integration branch.
 
 Other commands: `run-list`, `run-show --run-id <run>` (compact by default: ids, states, owner,
 attempt, live tile, agent status and open gates; add `--detail` for every field and costs, or
 `--full` to also include worker reports; use them only when the compact view lacks what you need),
 `task-list --run-id <run>`,
 `gate-create --run-id <run> --task-id <t> --question "..." --option a --option b`,
-`gate-resolve --run-id <run> --gate-id <g> --resolution a`, and
+`gate-resolve --run-id <run> --gate-id <g> --resolution a`,
+`task-accept --run-id <run> --task-id <id> --note "<what you verified>"` (manually completes a
+failed-reported task when you verified the work by hand; also works on review/verifying tasks), and
 `run-set-status --status paused|active|cancelled`.
 
 ## 7. Autonomy
@@ -396,6 +420,9 @@ Place in the repo root (may be gitignored). Read at every dispatch start; missin
 
 - `link`: directories only. Junction on Windows (`mklink /J`, no admin), symlink elsewhere.
   `readOnly: true` denies `Edit`/`Write` to that path in the worker's `claude-settings.json`.
+  Do not link directories that builds write into (for example `node_modules` when Vite writes
+  its temp config there): the link points at the main checkout, so writes land there and
+  parallel builds collide. Use `copy` or run setup in the worktree instead.
 - `copy`: files or directories, copied recursively.
 - `exclusive`: names available for task `exclusive` fields (typo guard). The name `main` is
   reserved for in-place tasks.

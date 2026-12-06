@@ -8,6 +8,7 @@ import type { SplitDirection, ProjectViewState, ProjectPanelState } from '~/doma
 import React from 'react';
 import { listen } from '@tauri-apps/api/event';
 
+import { isRemote } from '~/adapter/transport';
 import { clearAlert } from '~/usecase/util/alerts';
 import { NOTE_DEFAULT_COLOR } from '~/usecase/util/note';
 import { getPref, setPref } from '~/usecase/util/prefs';
@@ -19,6 +20,7 @@ import { moveProject, moveFrameOrder } from '~/usecase/util/projectOrder';
 import { killPtySession } from '~/adapter/pty/sidecar.client';
 import { isHeadlessTile } from '~/usecase/util/agents';
 import { toStored, toRuntime } from '~/usecase/util/workspaceCanvas';
+import { keepLocalSelection } from '~/usecase/util/projectSelection';
 import { workspaceService } from '~/usecase/service/workspace.service';
 import { unlinkNote, deleteNote, unlinkTerm } from '~/adapter/notes/notes.client';
 import { withFrameCreated, withFramePatched } from '~/usecase/util/frame';
@@ -29,6 +31,7 @@ import {
   DEFAULT_PROJECT,
   splitPanelGroup,
   projectRootPath,
+  resolveKnownProject,
   updateSplitRatio,
   normalizeProjectPath,
   activateTileInProject,
@@ -249,35 +252,63 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
   const onPersistRef = React.useRef(onPersist);
   onPersistRef.current = onPersist;
   const pendingSaveRef = React.useRef(false);
+  const ownStatesRef = React.useRef(new WeakSet<CanvasState>(seed ? [seed] : []));
+  const appliedRef = React.useRef({ tiles, frames, projectView });
+  const revRef = React.useRef(seed?.rev ?? 0);
+
+  const persistNow = () => {
+    pendingSaveRef.current = false;
+    revRef.current += 1;
+    const stored: CanvasState = {
+      ...toStored({
+        tiles: tilesRef.current,
+        view: viewRef.current,
+        frames: framesRef.current,
+        projectView: projectViewRef.current
+      }),
+      rev: revRef.current
+    };
+    ownStatesRef.current.add(stored);
+    onPersistRef.current(stored);
+  };
 
   React.useEffect(() => {
+    if (!seed || ownStatesRef.current.has(seed)) return;
+    ownStatesRef.current.add(seed);
+    const incomingRev = seed.rev ?? 0;
+    if (!isRemote() && (pendingSaveRef.current || incomingRev <= revRef.current)) {
+      revRef.current = Math.max(revRef.current, incomingRev);
+      if (!pendingSaveRef.current) persistNow();
+      return;
+    }
+    revRef.current = incomingRev;
+    pendingSaveRef.current = false;
+    const next = toRuntime(seed);
+    const nextView = keepLocalSelection(
+      syncWithFrames(seed.projectView, next.tiles, next.frames),
+      projectViewRef.current
+    );
+    appliedRef.current = { tiles: next.tiles, frames: next.frames, projectView: nextView };
+    tilesRef.current = next.tiles;
+    framesRef.current = next.frames;
+    projectViewRef.current = nextView;
+    setTiles(next.tiles);
+    setFrames(next.frames);
+    setProjectView(nextView);
+  }, [seed]);
+
+  React.useEffect(() => {
+    const applied = appliedRef.current;
+    const changed = applied.tiles !== tiles || applied.frames !== frames || applied.projectView !== projectView;
+    if (isRemote() && !changed) return;
     pendingSaveRef.current = true;
-    const id = setTimeout(() => {
-      pendingSaveRef.current = false;
-      onPersistRef.current(
-        toStored({
-          tiles: tilesRef.current,
-          view: viewRef.current,
-          frames: framesRef.current,
-          projectView: projectViewRef.current
-        })
-      );
-    }, 400);
+    const id = setTimeout(persistNow, 400);
     return () => clearTimeout(id);
   }, [tiles, view, frames, projectView]);
 
   React.useEffect(
     () => () => {
-      if (!pendingSaveRef.current) return;
-      pendingSaveRef.current = false;
-      onPersistRef.current(
-        toStored({
-          tiles: tilesRef.current,
-          view: viewRef.current,
-          frames: framesRef.current,
-          projectView: projectViewRef.current
-        })
-      );
+      if (pendingSaveRef.current) persistNow();
     },
     []
   );
@@ -841,7 +872,9 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
 
   const placeFileTile = React.useCallback(
     (root: string, filePath: string, type: 'editor' | 'code', sideSplit?: boolean) => {
-      const normRoot = projectRootPath(root) || projectViewRef.current.activeProject || '';
+      const { projects, activeProject } = projectViewRef.current;
+      const normRoot = resolveKnownProject(projects, root, filePath, activeProject);
+      if (!normRoot) return;
       const existingTile = tilesRef.current.find((t) => {
         if (t.type !== type || t.filePath !== filePath) return false;
         if (type === 'code' && t.cwd) {
@@ -851,14 +884,16 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
       });
 
       if (existingTile) {
-        if (sideSplit && normRoot) {
+        activateTile(existingTile.id);
+        if (sideSplit) {
           setProjectView((prev) => {
-            const canonical =
-              prev.projects.find((p) => p.toLowerCase() === normRoot.toLowerCase()) ?? prev.activeProject ?? normRoot;
+            const canonical = prev.activeProject ?? normRoot;
             const basePanel = prev.byProject[panelKey(canonical)] ?? emptyProjectPanelState([existingTile.id]);
+            const groupId = Object.values(basePanel.groups).find((group) => group.tileIds.includes(existingTile.id))?.id;
             const nextPanel = splitPanelGroup(basePanel, {
               direction: 'horizontal',
-              tileId: existingTile.id
+              tileId: existingTile.id,
+              groupId
             });
             const next: ProjectViewState = {
               ...prev,
@@ -871,8 +906,6 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
             projectViewRef.current = next;
             return next;
           });
-        } else {
-          activateTile(existingTile.id);
         }
         return;
       }
@@ -901,9 +934,7 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
 
       if (normRoot) {
         setProjectView((prev) => {
-          const existingProj = prev.projects.find((p) => p.toLowerCase() === normRoot.toLowerCase());
-          const canonical = existingProj ?? normRoot;
-          const projects = existingProj ? prev.projects : [...prev.projects, canonical];
+          const canonical = normRoot;
           const basePanel = prev.byProject[panelKey(canonical)] ?? emptyProjectPanelState();
           const activeGroup = basePanel.groups[basePanel.activeGroupId];
           const nextPanel =
@@ -912,7 +943,6 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
               : activateTileInProject(basePanel, { tileId: id });
           const next: ProjectViewState = {
             ...prev,
-            projects,
             activeProject: canonical,
             byProject: {
               ...prev.byProject,
@@ -1238,6 +1268,7 @@ export const useProjectView = ({ seed, wsId, onPersist }: UseProjectViewArgs) =>
   const setTileOscTitle = React.useCallback((id: string, title: string) => {
     const oscTitle = title.trim() || undefined;
     setTiles((prev) => {
+      if (!prev.some((t) => t.id === id && t.oscTitle !== oscTitle)) return prev;
       const next = prev.map((t) => (t.id === id && t.oscTitle !== oscTitle ? { ...t, oscTitle } : t));
       tilesRef.current = next;
       return next;
