@@ -33,6 +33,7 @@ jobs:
         run: cargo test --manifest-path sidecar-rs/runtime/Cargo.toml
 
       - name: Sidecar tests
+        timeout-minutes: 15
         run: cargo test --manifest-path sidecar-rs/Cargo.toml
 
       - name: Build sidecar binaries
