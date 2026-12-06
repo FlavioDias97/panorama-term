@@ -91,7 +91,8 @@ test('a failed launch and a wait say why, and a closed terminal is not read', ()
             since: 1
           }
         }),
-        task('t3', { status: 'completed' })
+        task('t3', { status: 'completed' }),
+        task('t4')
       ],
       [
         dispatch('d1', 't1', 1, {
@@ -101,15 +102,23 @@ test('a failed launch and a wait say why, and a closed terminal is not read', ()
           summary: '\nspawn failed: agent did not start\nmore'
         }),
         dispatch('d2', 't2', 1, { live: false, status: 'failed', failureClass: 'launch_failed' }),
-        dispatch('d3', 't3', 1, { live: false, status: 'reported', endedAt: 4 })
+        dispatch('d3', 't3', 1, { live: false, status: 'reported', endedAt: 4 }),
+        dispatch('d4', 't4', 1, { live: true, starting: true, tileId: undefined })
       ]
     )
   ]);
   expect(rows.map((r) => r.note)).toEqual([
     'spawn failed: agent did not start',
     'short wait: claude:haiku unavailable',
+    undefined,
     undefined
   ]);
-  expect(rows.map((r) => r.tileId)).toEqual([undefined, undefined, undefined]);
-  expect(rows.map((r) => r.ended)).toEqual([false, false, true]);
+  expect(rows.map((r) => r.tileId)).toEqual([undefined, undefined, undefined, undefined]);
+  expect(rows.map((r) => r.ended)).toEqual([false, false, true, false]);
+  expect(rows.map((r) => [r.live, r.starting])).toEqual([
+    [false, false],
+    [false, false],
+    [false, false],
+    [false, true]
+  ]);
 });

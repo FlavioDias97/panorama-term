@@ -16,6 +16,8 @@ export interface WorkerRow {
   tileId?: string;
   worktree?: string;
   live: boolean;
+  // Its agent is still being launched.
+  starting: boolean;
   startedAt?: number;
   endedAt?: number;
   // Why it waits or failed.
@@ -66,6 +68,7 @@ export const workerRows = (runs: RunDetail[]): WorkerRow[] =>
           tileId: live ? d?.tileId : undefined,
           worktree: d?.worktree,
           live,
+          starting: Boolean(d?.starting),
           startedAt: d?.startedAt,
           endedAt: d?.endedAt,
           note: task.wait?.reason ?? (failed ? (firstLine(d?.summary) ?? d?.failureClass ?? task.lastFailure) : undefined),

@@ -235,7 +235,9 @@ const WorkerItem = ({ row, now, open, visible, detail, onToggle }: WorkerItemPro
           {row.live ? (
             <Output text={screen} error={null} />
           ) : (
-            <p className={styles.note}>{row.dispatchId ? 'Its terminal is closed.' : 'Not started yet.'}</p>
+            <p className={styles.note}>
+              {row.starting ? 'Starting the agent.' : row.dispatchId ? 'Its terminal is closed.' : 'Not started yet.'}
+            </p>
           )}
           {stopError && <p className={styles.note}>{stopError}</p>}
           {(row.live || stoppable) && (
