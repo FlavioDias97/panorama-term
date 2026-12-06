@@ -83,6 +83,12 @@
   &[data-status='failed'] {
     color: var(--danger, #e5484d);
   }
+
+  &[data-status='waiting'],
+  &[data-status='blocked'],
+  &[data-status='review'] {
+    color: #e0844a;
+  }
 }
 
 .elapsed {
@@ -137,6 +143,30 @@
   color: var(--text-dim);
   text-overflow: ellipsis;
   white-space: nowrap;
+
+  &[data-note] {
+    color: #e0844a;
+  }
+}
+
+.action {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border-2);
+  border-radius: 4px;
+
+  &:hover {
+    color: var(--text-1);
+    background: var(--hover-1);
+  }
 }
 
 .meta,

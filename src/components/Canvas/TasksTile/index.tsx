@@ -1,13 +1,18 @@
 import type { FeedLine } from '~/usecase/util/codexFeed';
+import type { WorkerRow } from '~/usecase/util/orchWorkers';
 import type { BgTask, TasksDetail } from '~/usecase/util/bgTasks';
 
 import React from 'react';
-import { Bot, Radio, Trash2, ChevronDown, ChevronRight, SquareTerminal } from 'lucide-react';
+import { Bot, Radio, Trash2, ChevronDown, ChevronRight, SquareTerminal, ExternalLink } from 'lucide-react';
 
 import { formatElapsed } from '~/usecase/util/elapsed';
 import { useFileTail } from '~/usecase/hooks/useFileTail';
 import { useCodexFeed } from '~/usecase/hooks/useCodexFeed';
-import { CodexLogo, KimiLogo, OpenCodeLogo, AntigravityLogo } from '~/components/commons/AgentIcons';
+import ClaudeLogo from '~/components/commons/ClaudeLogo';
+import { requestShowWorker } from '~/usecase/util/orchBoardRequest';
+import { WORKER_STATUS_LABEL } from '~/usecase/util/orchWorkers';
+import { useOrchWorkers, useWorkerScreen } from '~/usecase/hooks/useOrchWorkers';
+import { PiLogo, CodexLogo, KimiLogo, OpenCodeLogo, AntigravityLogo, GenericAgentLogo } from '~/components/commons/AgentIcons';
 import { useBgTasks, useTasksDetail, clearFinished, cliOf } from '~/usecase/util/bgTasks';
 
 import styles from './styles.module.scss';
@@ -34,6 +39,16 @@ const TaskIcon = ({ task, cli }: { task: BgTask; cli?: string }) => {
   if (cli === 'opencode') return <OpenCodeLogo size={ICON} />;
   if (cli === 'agy' || cli === 'antigravity') return <AntigravityLogo size={ICON} />;
   return <SquareTerminal size={ICON} />;
+};
+
+const AgentLogo = ({ agent }: { agent?: string }) => {
+  if (agent === 'claude') return <ClaudeLogo size={ICON} />;
+  if (agent === 'codex') return <CodexLogo size={ICON} />;
+  if (agent === 'kimi') return <KimiLogo size={ICON} />;
+  if (agent === 'opencode') return <OpenCodeLogo size={ICON} />;
+  if (agent === 'pi') return <PiLogo size={ICON} />;
+  if (agent === 'antigravity') return <AntigravityLogo size={ICON} />;
+  return <GenericAgentLogo size={ICON} />;
 };
 
 const Feed = ({ lines, detail }: { lines: FeedLine[]; detail: TasksDetail }) => {
@@ -163,15 +178,81 @@ const TaskItem = ({ task, now, open, visible, detail, onToggle }: TaskItemProps)
   );
 };
 
+interface WorkerItemProps {
+  row: WorkerRow;
+  now: number;
+  open: boolean;
+  visible: boolean;
+  detail: TasksDetail;
+  onToggle: () => void;
+}
+
+// A task of a run this terminal coordinates: its worker's agent, state, why it waits or failed, and its live screen.
+const WorkerItem = ({ row, now, open, visible, detail, onToggle }: WorkerItemProps) => {
+  const running = row.status === 'dispatched' || row.status === 'verifying';
+  const summarize = detail !== 'compact' && running && !row.note;
+  const screen = useWorkerScreen(row.runId, visible && row.live && (open || summarize) ? row.dispatchId : undefined);
+  const summary = row.note ?? (summarize ? lastLine(screen) : undefined);
+  const showTerminal = () =>
+    row.tileId &&
+    requestShowWorker({ tileId: row.tileId, cwd: row.worktree ?? '', group: { id: row.runId, title: row.runTitle } });
+
+  return (
+    <div className={styles.task} data-ended={row.ended}>
+      <button type="button" className={styles.taskHead} onClick={onToggle} aria-expanded={open} title={row.title}>
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        <span className={styles.icon}>
+          <AgentLogo agent={row.agent} />
+        </span>
+        {running && row.live && <span className={styles.dot} />}
+        <span className={styles.title}>
+          {row.taskId} {row.title}
+        </span>
+        <span className={styles.status} data-status={row.status}>
+          {WORKER_STATUS_LABEL[row.status]}
+        </span>
+        {row.startedAt && <span className={styles.elapsed}>{formatElapsed((row.endedAt ?? now) - row.startedAt)}</span>}
+      </button>
+      {!open && summary && (
+        <div className={styles.summary} data-note={Boolean(row.note) || undefined}>
+          {summary}
+        </div>
+      )}
+      {open && (
+        <div className={styles.taskBody}>
+          <div className={styles.meta}>
+            {[row.agent, row.model, row.attempt > 1 ? `attempt ${row.attempt}` : '', row.runTitle].filter(Boolean).join(' · ')}
+          </div>
+          {row.note && <p className={styles.label}>{row.note}</p>}
+          {row.live ? (
+            <>
+              <Output text={screen} error={null} />
+              <button type="button" className={styles.action} onClick={showTerminal}>
+                <ExternalLink size={12} />
+                Show terminal
+              </button>
+            </>
+          ) : (
+            <p className={styles.note}>{row.dispatchId ? 'Its terminal is closed.' : 'Not started yet.'}</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const TasksTile = ({ sourceId, visible }: { sourceId: string; visible: boolean }) => {
   const tasks = useBgTasks(sourceId);
+  const workers = useOrchWorkers(sourceId, visible);
   const detail = useTasksDetail();
   const [toggled, setToggled] = React.useState<Set<string>>(() => new Set());
   const [finishedOpen, setFinishedOpen] = React.useState(true);
+  const [workersOpen, setWorkersOpen] = React.useState(true);
   const [now, setNow] = React.useState(Date.now);
   const running = tasks.filter((t) => !t.endedAt);
   const finished = tasks.filter((t) => t.endedAt);
-  const anyRunning = running.length > 0;
+  const workersBusy = workers.filter((w) => !w.ended).length;
+  const anyRunning = running.length > 0 || workers.some((w) => w.live);
 
   React.useEffect(() => {
     if (!anyRunning || !visible) return;
@@ -192,13 +273,40 @@ const TasksTile = ({ sourceId, visible }: { sourceId: string; visible: boolean }
   const item = (t: BgTask) => (
     <TaskItem key={t.id} task={t} now={now} open={isOpen(t)} visible={visible} detail={detail} onToggle={toggle(t.id)} />
   );
+  const worker = (w: WorkerRow) => (
+    <WorkerItem
+      key={w.key}
+      row={w}
+      now={now}
+      open={toggled.has(w.key) !== (detail === 'full' && w.live)}
+      visible={visible}
+      detail={detail}
+      onToggle={toggle(w.key)}
+    />
+  );
 
   return (
     <div className={styles.root}>
-      {tasks.length === 0 && (
+      {tasks.length === 0 && workers.length === 0 && (
         <p className={styles.empty}>
           No tasks yet. Subagents, background shells and monitors the agent starts, and other agent CLIs it runs, show up here.
         </p>
+      )}
+      {workers.length > 0 && (
+        <div className={styles.group}>
+          <div className={styles.groupHead}>
+            <button
+              type="button"
+              className={styles.groupToggle}
+              onClick={() => setWorkersOpen((o) => !o)}
+              aria-expanded={workersOpen}
+            >
+              {workersOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              Workers {workersBusy}/{workers.length}
+            </button>
+          </div>
+          {workersOpen && workers.map(worker)}
+        </div>
       )}
       {running.map(item)}
       {finished.length > 0 && (

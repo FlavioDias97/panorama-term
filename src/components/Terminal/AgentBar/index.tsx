@@ -1075,8 +1075,10 @@ const AgentBar = ({ tileId, cwd, sessionId, active, send, getLines, getFrame, ge
   const liveAgents = agentType === 'claude' ? structured?.subagents ?? [] : [];
   // With a tasks tile the chip counts subagents too; the inline panel (also where no view has tasks tiles) lists shells only.
   const tasksTile = tasksInTile();
-  const taskCount = shells.length + (tasksTile ? liveAgents.length : 0);
-  const orchLabel = useOrchCoordinator(tileId).label;
+  const { label: orchLabel, run: orchRun } = useOrchCoordinator(tileId);
+  // The tile also lists the workers of the runs this terminal coordinates.
+  const workerCount = tasksTile ? (orchRun?.runningDispatches ?? 0) : 0;
+  const taskCount = shells.length + (tasksTile ? liveAgents.length : 0) + workerCount;
   const hasOrchChip = agentType === 'claude' && orchLabel != null;
   const hasStatus = Boolean(parsed.model || parsed.mode || parsed.focused || parsed.progress != null || effort || structured?.costUsd != null || taskCount > 0 || hasOrchChip);
 
@@ -1099,6 +1101,11 @@ const AgentBar = ({ tileId, cwd, sessionId, active, send, getLines, getFrame, ge
   React.useEffect(() => {
     if (reportAgents(tileId, liveAgents, endedAgents)) autoOpenTasks();
   }, [tileId, agentsKey]);
+  const prevWorkers = React.useRef(workerCount);
+  React.useEffect(() => {
+    if (workerCount > prevWorkers.current) autoOpenTasks();
+    prevWorkers.current = workerCount;
+  }, [workerCount]);
 
   const suggestFetch = { arg: fetchArgs, slash: fetchSlash, model: fetchModels, effort: fetchEfforts };
   const suggestSelect = { arg: onArgSelect, slash: onSlashSelect, model: onModelSelect, effort: onEffortSelect };
